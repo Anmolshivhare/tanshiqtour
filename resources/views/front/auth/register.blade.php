@@ -22,6 +22,14 @@
                             </div>
                         @endif
 
+                        @if (session('message'))
+                            <div class="alert alert-success alert-dismissible fade show" role="alert">
+                                {{ session('message') }}
+                                <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                            </div>
+                        @endif
+
+                        @if (!session('registration_otp_email'))
                         <form method="POST" action="{{ route('front.post-register') }}">
                             @csrf
 
@@ -111,10 +119,39 @@
 
                             <div class="d-grid">
                                 <button type="submit" class="btn btn-primary btn-lg fw-bold">
-                                    <i class="fa-solid fa-user-plus me-2"></i>Create Account
+                                    <i class="fa-solid fa-paper-plane me-2"></i>Send verification code
                                 </button>
                             </div>
                         </form>
+                        @else
+                            <div class="alert alert-info" role="status">
+                                Enter the 6-digit code sent to {{ session('registration_otp_email') }} to finish creating your account.
+                            </div>
+                            <form method="POST" action="{{ route('front.verify-registration-code') }}">
+                                @csrf
+                                <input type="hidden" name="email" value="{{ session('registration_otp_email') }}">
+                                <div class="mb-3">
+                                    <label for="code" class="form-label fw-semibold">Email verification code</label>
+                                    <input type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
+                                        class="form-control @error('code') is-invalid @enderror" id="code" name="code"
+                                        placeholder="Enter 6-digit code" required>
+                                    @error('code')
+                                        <div class="text-danger small mt-1">{{ $message }}</div>
+                                    @enderror
+                                </div>
+                                <div class="d-grid">
+                                    <button type="submit" class="btn btn-primary btn-lg fw-bold">
+                                        <i class="fa-solid fa-user-check me-2"></i>Verify Email &amp; Create Account
+                                    </button>
+                                </div>
+                            </form>
+                            <form method="POST" action="{{ route('front.resend-registration-code') }}" class="mt-2">
+                                @csrf
+                                <div class="d-grid">
+                                    <button type="submit" class="btn btn-outline-secondary">Resend code</button>
+                                </div>
+                            </form>
+                        @endif
 
                         <hr class="my-4">
 
