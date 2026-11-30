@@ -71,11 +71,14 @@ Route::get('/sitemap.xml', function () {
 
 // Frontend Authentication Routes
 Route::get('/login', [FrontAuthController::class, 'showLogin'])->name('front.login');
-Route::post('/login', [FrontAuthController::class, 'login'])->name('front.post-login');
+Route::post('/login/send-code', [FrontAuthController::class, 'sendLoginCode'])->middleware('throttle:10,1')->name('front.post-login');
+Route::post('/login/verify-code', [FrontAuthController::class, 'verifyLoginCode'])->middleware('throttle:12,1')->name('front.verify-login-code');
 Route::get('/auth/google', [FrontAuthController::class, 'redirectToGoogle'])->name('front.google.redirect');
 Route::get('/auth/google/callback', [FrontAuthController::class, 'handleGoogleCallback'])->name('front.google.callback');
 Route::get('/register', [FrontAuthController::class, 'showRegister'])->name('front.register');
-Route::post('/register', [FrontAuthController::class, 'register'])->name('front.post-register');
+Route::post('/register', [FrontAuthController::class, 'register'])->middleware('throttle:10,1')->name('front.post-register');
+Route::post('/register/verify-code', [FrontAuthController::class, 'verifyRegistrationCode'])->middleware('throttle:12,1')->name('front.verify-registration-code');
+Route::post('/register/resend-code', [FrontAuthController::class, 'resendRegistrationCode'])->middleware('throttle:10,1')->name('front.resend-registration-code');
 Route::get('/profile', [FrontAuthController::class, 'showProfile'])->name('front.profile')->middleware('auth');
 Route::post('/profile', [FrontAuthController::class, 'updateProfile'])->name('front.profile.update')->middleware('auth');
 Route::post('/logout', [FrontAuthController::class, 'logout'])->name('front.logout');

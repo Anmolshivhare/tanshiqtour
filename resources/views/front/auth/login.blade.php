@@ -42,7 +42,7 @@
                                     </span>
                                     <input type="email"
                                         class="form-control border-start-0 ps-0 @error('email') is-invalid @enderror"
-                                        id="email" name="email" value="{{ old('email') }}"
+                                        id="email" name="email" value="{{ old('email', session('login_otp_email')) }}"
                                         placeholder="Enter your email" required>
                                 </div>
                                 @error('email')
@@ -50,36 +50,33 @@
                                 @enderror
                             </div>
 
-                            <div class="mb-3">
-                                <label for="password" class="form-label fw-semibold">Password</label>
-                                <div class="input-group">
-                                    <span class="input-group-text bg-light border-end-0">
-                                        <i class="fa-solid fa-lock text-muted"></i>
-                                    </span>
-                                    <input type="password"
-                                        class="form-control border-start-0 border-end-0 ps-0 @error('password') is-invalid @enderror"
-                                        id="password" name="password" placeholder="Enter your password" required>
-                                    <button type="button" class="input-group-text bg-light border-start-0"
-                                        onclick="togglePassword()">
-                                        <i class="fa-solid fa-eye text-muted" id="toggleIcon"></i>
-                                    </button>
-                                </div>
-                                @error('password')
-                                    <div class="text-danger small mt-1">{{ $message }}</div>
-                                @enderror
-                            </div>
-
-                            <div class="mb-4 form-check">
-                                <input type="checkbox" class="form-check-input" id="remember_me" name="remember_me">
-                                <label class="form-check-label text-muted" for="remember_me">Remember me</label>
-                            </div>
-
                             <div class="d-grid">
                                 <button type="submit" class="btn btn-primary btn-lg fw-bold">
-                                    <i class="fa-solid fa-right-to-bracket me-2"></i>Sign In
+                                    <i class="fa-solid fa-paper-plane me-2"></i>Send sign-in code
                                 </button>
                             </div>
                         </form>
+
+                        @if (session('otp_sent') || session('login_otp_email'))
+                            <form method="POST" action="{{ route('front.verify-login-code') }}" class="mt-3">
+                                @csrf
+                                <input type="hidden" name="email" value="{{ old('email', session('login_otp_email')) }}">
+                                <div class="mb-3">
+                                    <label for="code" class="form-label fw-semibold">Email code</label>
+                                    <input type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6"
+                                        class="form-control @error('code') is-invalid @enderror" id="code" name="code"
+                                        placeholder="Enter 6-digit code" required>
+                                    @error('code')
+                                        <div class="text-danger small mt-1">{{ $message }}</div>
+                                    @enderror
+                                </div>
+                                <div class="d-grid">
+                                    <button type="submit" class="btn btn-primary btn-lg fw-bold">
+                                        <i class="fa-solid fa-right-to-bracket me-2"></i>Verify &amp; Sign In
+                                    </button>
+                                </div>
+                            </form>
+                        @endif
 
                         <hr class="my-4">
 
@@ -101,22 +98,3 @@
         </div>
     </div>
 @endsection
-
-@push('scripts')
-    <script>
-        function togglePassword() {
-            const passwordInput = document.getElementById('password');
-            const toggleIcon = document.getElementById('toggleIcon');
-
-            if (passwordInput.type === 'password') {
-                passwordInput.type = 'text';
-                toggleIcon.classList.remove('fa-eye');
-                toggleIcon.classList.add('fa-eye-slash');
-            } else {
-                passwordInput.type = 'password';
-                toggleIcon.classList.remove('fa-eye-slash');
-                toggleIcon.classList.add('fa-eye');
-            }
-        }
-    </script>
-@endpush

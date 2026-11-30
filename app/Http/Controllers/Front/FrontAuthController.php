@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Front;
 
 use App\Helpers\UserHelper;
 use App\Http\Controllers\Controller;
-use App\Http\Requests\Front\FrontLoginRequest;
 use App\Http\Requests\Front\FrontRegisterRequest;
 use App\Http\Requests\Front\FrontProfileRequest;
 use App\Models\User;
@@ -15,6 +14,10 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Crypt;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Laravel\Socialite\Facades\Socialite;
@@ -57,30 +60,88 @@ class FrontAuthController extends Controller
         return view('front.auth.login');
     }
 
-    /**
-     * Handle login
-     */
-    public function login(FrontLoginRequest $request): RedirectResponse
+    /** Send a one-time login code to an existing account. */
+    public function sendLoginCode(Request $request): RedirectResponse
     {
-        $credentials = [
-            'email' => $request->email,
-            'password' => $request->password,
-        ];
+        $validated = $request->validate(['email' => ['required', 'email', 'max:255']]);
+        $email = Str::lower(trim($validated['email']));
+        $key = hash('sha256', $email);
 
-        $remember = $request->has('remember_me');
-
-        if ($this->userRepository->attemptFrontLogin($credentials, $remember)) {
-            if ($this->userRepository->currentFrontUser()->status == config('constants.in_active_status_value')) {
-                $this->userRepository->logoutFrontUser();
-                $request->session()->invalidate();
-                return redirect()->route('front.login')->with('error', trans('app.auth.login.inactive_access'));
-            }
-
-            $request->session()->regenerate();
-            return redirect()->intended(route('home'))->with('message', 'Welcome back!');
+        if (RateLimiter::tooManyAttempts('login-otp-send:' . $request->ip(), 5)) {
+            return back()->withErrors(['email' => 'Too many code requests. Please try again later.'])->withInput();
         }
 
-        return redirect()->back()->with('error', 'Invalid email or password.')->withInput();
+        RateLimiter::hit('login-otp-send:' . $request->ip(), 60);
+        $user = User::whereRaw('LOWER(email) = ?', [$email])->first();
+        if (!$user) {
+            return back()->withErrors(['email' => 'This email is not registered. Please create an account first.'])->withInput();
+        }
+        if ((string) $user->status === (string) config('constants.in_active_status_value')) {
+            return back()->withErrors(['email' => 'Your account is inactive. Please contact support.'])->withInput();
+        }
+
+        $cooldownKey = 'login_otp_cooldown:' . $key;
+        if (!Cache::add($cooldownKey, true, now()->addSeconds((int) config('auth_otp.resend_cooldown', 60)))) {
+            return back()->with('error', 'Please wait before requesting another code.')->withInput();
+        }
+
+        $code = (string) random_int(100000, 999999);
+        $ttl = (int) config('auth_otp.expiry_minutes', 5);
+        Cache::put('login_otp:' . $key, Hash::make($code), now()->addMinutes($ttl));
+        Cache::forget('login_otp_attempts:' . $key);
+
+        try {
+            Mail::raw("Your sign-in code is {$code}. It expires in {$ttl} minutes. If you did not request it, you can ignore this email.", function ($message) use ($email) {
+                $message->to($email)->subject(config('app.name') . ' sign-in code');
+            });
+        } catch (Exception $e) {
+            Cache::forget('login_otp:' . $key);
+            Cache::forget($cooldownKey);
+            report($e);
+            return back()->with('error', 'We could not send your code. Please try again.')->withInput();
+        }
+
+        $request->session()->put('login_otp_email', $email);
+        return back()->with('otp_sent', true)->with('message', 'A sign-in code has been sent to your email.');
+    }
+
+    /** Verify a login code and establish the customer session. */
+    public function verifyLoginCode(Request $request): RedirectResponse
+    {
+        $validated = $request->validate(['email' => ['required', 'email', 'max:255'], 'code' => ['required', 'digits:6']]);
+        $email = Str::lower(trim($validated['email']));
+        $key = hash('sha256', $email);
+
+        if (RateLimiter::tooManyAttempts('login-otp-verify:' . $request->ip(), 10)) {
+            return back()->with('otp_sent', true)->withErrors(['code' => 'Too many attempts. Please wait before trying again.'])->withInput();
+        }
+        RateLimiter::hit('login-otp-verify:' . $request->ip(), 60);
+
+        $storedHash = Cache::get('login_otp:' . $key);
+        $attemptKey = 'login_otp_attempts:' . $key;
+        $attempts = (int) Cache::get($attemptKey, 0);
+        if (!$storedHash || $attempts >= 5 || !Hash::check($validated['code'], $storedHash)) {
+            Cache::put($attemptKey, $attempts + 1, now()->addMinutes((int) config('auth_otp.expiry_minutes', 5)));
+            if ($attempts + 1 >= 5) Cache::forget('login_otp:' . $key);
+            return back()->with('otp_sent', true)->withErrors(['code' => 'The code is invalid or expired.'])->withInput();
+        }
+
+        $user = User::whereRaw('LOWER(email) = ?', [$email])->first();
+        if (!$user || (string) $user->status === (string) config('constants.in_active_status_value')) {
+            Cache::forget('login_otp:' . $key);
+            return redirect()->route('front.login')->with('error', $user
+                ? 'Your account is inactive. Please contact support.'
+                : 'This email is not registered. Please create an account first.');
+        }
+
+        Cache::forget('login_otp:' . $key);
+        Cache::forget($attemptKey);
+        Cache::forget('login_otp_cooldown:' . $key);
+        $request->session()->forget('login_otp_email');
+        $this->userRepository->loginFrontUser($user, true);
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('home'))->with('message', 'Welcome back!');
     }
 
     /** Start the Google OAuth authorization flow. */
@@ -175,38 +236,160 @@ class FrontAuthController extends Controller
         return view('front.auth.register');
     }
 
-    /**
-     * Handle registration
-     */
+    /** Begin registration by sending an email verification code. */
     public function register(FrontRegisterRequest $request): RedirectResponse
     {
-        try {
-            DB::beginTransaction();
+        $data = $request->validated();
+        $data['email'] = Str::lower(trim($data['email']));
+        $emailKey = hash('sha256', $data['email']);
 
-            // Create user with customer role
-            $user = User::create([
-                'name' => $request->name,
-                'email' => $request->email,
-                'phone_no' => $request->phone,
-                'password' => Hash::make($request->password),
-                'status' => config('constants.active_status_value', 1),
-            ]);
-
-            // Assign customer role
-            $user->assignRole(config('constants.customer_role_name', 'customer'));
-
-            DB::commit();
-
-            // Auto login
-            $this->userRepository->loginFrontUser($user);
-            $request->session()->regenerate();
-
-            return redirect()->intended(route('home'))->with('message', 'Registration successful! Welcome!');
-
-        } catch (Exception $e) {
-            DB::rollBack();
-            return redirect()->back()->with('error', 'Registration failed. Please try again.')->withInput();
+        if (User::whereRaw('LOWER(email) = ?', [$data['email']])->exists()) {
+            return back()->withErrors(['email' => 'This email is already registered.'])->withInput();
         }
+        if (User::where('phone_no', $data['phone'])->exists()) {
+            return back()->withErrors(['phone' => 'This phone number is already registered.'])->withInput();
+        }
+        if (RateLimiter::tooManyAttempts('register-otp-send:' . $request->ip(), 5)) {
+            return back()->withErrors(['email' => 'Too many code requests. Please try again later.'])->withInput();
+        }
+        RateLimiter::hit('register-otp-send:' . $request->ip(), 60);
+
+        $cooldownKey = 'register_otp_cooldown:' . $emailKey;
+        if (!Cache::add($cooldownKey, true, now()->addSeconds((int) config('auth_otp.resend_cooldown', 60)))) {
+            return back()->with('registration_otp_sent', true)->withErrors(['email' => 'Please wait before requesting another code.'])->withInput();
+        }
+
+        $ttl = (int) config('auth_otp.expiry_minutes', 5);
+        $code = (string) random_int(100000, 999999);
+        Cache::put('register_otp:' . $emailKey, Hash::make($code), now()->addMinutes($ttl));
+        Cache::put('register_otp_pending:' . $emailKey, Crypt::encryptString(json_encode([
+            'name' => $data['name'],
+            'email' => $data['email'],
+            'phone' => $data['phone'],
+            'password' => Hash::make($data['password']),
+        ], JSON_THROW_ON_ERROR)), now()->addMinutes($ttl));
+        Cache::forget('register_otp_attempts:' . $emailKey);
+
+        try {
+            $this->sendOtpEmail($data['email'], $code, $ttl, 'verify your email');
+        } catch (Exception $e) {
+            Cache::forget('register_otp:' . $emailKey);
+            Cache::forget('register_otp_pending:' . $emailKey);
+            Cache::forget($cooldownKey);
+            report($e);
+            return back()->with('error', 'We could not send your verification code. Please try again.')->withInput();
+        }
+
+        $request->session()->put('registration_otp_email', $data['email']);
+        return back()->with('registration_otp_sent', true)->with('message', 'A verification code has been sent to your email.');
+    }
+
+    /** Complete account creation only after the email code is verified. */
+    public function verifyRegistrationCode(Request $request): RedirectResponse
+    {
+        $validated = $request->validate(['email' => ['required', 'email', 'max:255'], 'code' => ['required', 'digits:6']]);
+        $email = Str::lower(trim($validated['email']));
+        if (!hash_equals((string) $request->session()->get('registration_otp_email'), $email)) {
+            return redirect()->route('front.register')->with('error', 'Please restart the registration process.');
+        }
+        $key = hash('sha256', $email);
+        if (RateLimiter::tooManyAttempts('register-otp-verify:' . $request->ip(), 10)) {
+            return back()->with('registration_otp_sent', true)->withErrors(['code' => 'Too many attempts. Please wait before trying again.']);
+        }
+        RateLimiter::hit('register-otp-verify:' . $request->ip(), 60);
+
+        $otpHash = Cache::get('register_otp:' . $key);
+        $pending = Cache::get('register_otp_pending:' . $key);
+        $attemptKey = 'register_otp_attempts:' . $key;
+        $attempts = (int) Cache::get($attemptKey, 0);
+        if (!$otpHash || !$pending || $attempts >= 5 || !Hash::check($validated['code'], $otpHash)) {
+            Cache::put($attemptKey, $attempts + 1, now()->addMinutes((int) config('auth_otp.expiry_minutes', 5)));
+            if ($attempts + 1 >= 5) Cache::forget('register_otp:' . $key);
+            return back()->with('registration_otp_sent', true)->withErrors(['code' => 'The code is invalid or expired.']);
+        }
+
+        try {
+            $data = json_decode(Crypt::decryptString($pending), true, 512, JSON_THROW_ON_ERROR);
+            if (User::whereRaw('LOWER(email) = ?', [$email])->exists() || User::where('phone_no', $data['phone'])->exists()) {
+                throw new Exception('The email or phone number is already registered.');
+            }
+
+            $user = DB::transaction(function () use ($data) {
+                $user = User::create([
+                    'name' => $data['name'],
+                    'email' => $data['email'],
+                    'phone_no' => $data['phone'],
+                    'password' => $data['password'],
+                    'is_email_verified' => true,
+                    'email_verified_at' => now(),
+                    'status' => config('constants.active_status_value', 1),
+                ]);
+                $user->assignRole(config('constants.customer_role_name', 'customer'));
+                return $user;
+            });
+        } catch (Exception $e) {
+            report($e);
+            Cache::forget('register_otp:' . $key);
+            Cache::forget('register_otp_pending:' . $key);
+            $request->session()->forget('registration_otp_email');
+            return redirect()->route('front.register')->with('error', 'Registration could not be completed. Please check your details and try again.');
+        }
+
+        Cache::forget('register_otp:' . $key);
+        Cache::forget('register_otp_pending:' . $key);
+        Cache::forget($attemptKey);
+        Cache::forget('register_otp_cooldown:' . $key);
+        $request->session()->forget('registration_otp_email');
+        $this->userRepository->loginFrontUser($user);
+        $request->session()->regenerate();
+
+        return redirect()->intended(route('home'))->with('message', 'Email verified. Your account has been created.');
+    }
+
+    /** Resend the pending registration code without asking for the password again. */
+    public function resendRegistrationCode(Request $request): RedirectResponse
+    {
+        $email = Str::lower(trim((string) $request->session()->get('registration_otp_email')));
+        if (!$email) return redirect()->route('front.register');
+
+        $key = hash('sha256', $email);
+        $pending = Cache::get('register_otp_pending:' . $key);
+        if (!$pending) {
+            $request->session()->forget('registration_otp_email');
+            return redirect()->route('front.register')->with('error', 'Your registration expired. Please submit the form again.');
+        }
+        if (RateLimiter::tooManyAttempts('register-otp-send:' . $request->ip(), 5)) {
+            return back()->with('registration_otp_sent', true)->with('error', 'Too many code requests. Please try again later.');
+        }
+
+        $cooldownKey = 'register_otp_cooldown:' . $key;
+        if (!Cache::add($cooldownKey, true, now()->addSeconds((int) config('auth_otp.resend_cooldown', 60)))) {
+            return back()->with('registration_otp_sent', true)->with('error', 'Please wait before requesting another code.');
+        }
+        RateLimiter::hit('register-otp-send:' . $request->ip(), 60);
+
+        $ttl = (int) config('auth_otp.expiry_minutes', 5);
+        $code = (string) random_int(100000, 999999);
+        Cache::put('register_otp:' . $key, Hash::make($code), now()->addMinutes($ttl));
+        Cache::put('register_otp_pending:' . $key, $pending, now()->addMinutes($ttl));
+        Cache::forget('register_otp_attempts:' . $key);
+        try {
+            $this->sendOtpEmail($email, $code, $ttl, 'verify your email');
+        } catch (Exception $e) {
+            Cache::forget('register_otp:' . $key);
+            Cache::forget($cooldownKey);
+            report($e);
+            return back()->with('registration_otp_sent', true)->with('error', 'We could not send your verification code. Please try again.');
+        }
+
+        return back()->with('registration_otp_sent', true)->with('message', 'A new verification code has been sent.');
+    }
+
+    private function sendOtpEmail(string $email, string $code, int $ttl, string $purpose): void
+    {
+        Mail::raw("Your {$purpose} code is {$code}. It expires in {$ttl} minutes. If you did not request it, you can ignore this email.", function ($message) use ($email, $purpose) {
+            $message->to($email)->subject(config('app.name') . ' ' . $purpose . ' code');
+        });
     }
 
     /**
